@@ -29,14 +29,14 @@ Both must pass clean.
 These are the rules the whole engine is built on. If your change touches
 code that runs inside an audio callback, it must:
 
-* **never allocate** (no `Vec::push` that can grow, no `format!`, no
-  `String`) - allocations cause underruns, underruns cause clicks
+* **never allocate** (no `Vec::push` - it can reallocate - no `format!`,
+  no `String`) - allocations cause underruns, underruns cause clicks
 * **never lock or block** (no `Mutex`, no I/O, no sleeps)
 * read its parameters from atomics or lock-free structures
 
 If the change is a new DSP module, it belongs in its own file with offline
-tests - see `app/src/formant.rs` for the pattern. Every kernel has been
-caught by tests before it could reach an ear; keep that streak going.
+tests - see `app/src/formant.rs` for the pattern. Those tests have caught
+real bugs before any ear had to; keep that streak going.
 
 ### UI
 
@@ -87,8 +87,8 @@ audio:
 * parametry czyta z atomików albo struktur lock-free
 
 Nowy moduł DSP to osobny plik z testami offline - wzorcem jest
-`app/src/formant.rs`. Każdy kernel był wyłapywany przez testy, zanim
-doszedł do czyjegokolwiek ucha; podtrzymaj tę serię.
+`app/src/formant.rs`. Te testy wyłapały prawdziwe bugi, zanim doszły do
+czyjegokolwiek ucha; podtrzymaj tę serię.
 
 ### UI
 
@@ -99,5 +99,5 @@ w których żyje sygnał.
 
 ### Testy uchem
 
-Zmiany DSP słucha się, nie tylko mierzy. Napisz w PR, co słyszałeś
+Zmiany DSP trzeba słuchać, nie tylko mierzyć. Napisz w PR, co słyszałeś
 i z którym presetem.

@@ -36,10 +36,10 @@ or its community in public spaces.
 ### Enforcement
 
 Instances of abusive, harassing or otherwise unacceptable behavior may be
-reported by contacting the project maintainer via a **private GitHub security
-advisory** or a direct report on the offending content. All complaints will be
-reviewed and investigated and will result in a response that is deemed
-necessary and appropriate to the circumstances. Maintainers have the right and
+reported by using GitHub's report option on the offending content, or by
+contacting the project maintainer directly. All complaints will be reviewed
+and investigated and will result in a response that is deemed necessary and
+appropriate to the circumstances. Maintainers have the right and
 responsibility to remove, edit or reject comments, commits, code, issues and
 pull requests that are not aligned to this code of conduct.
 
@@ -62,9 +62,9 @@ Zachowania, które budują pozytywne środowisko:
 * Kierowanie się dobrem społeczności
 * Okazywanie empatii innym członkom społeczności
 
-Zachowania nieakceptowane:
+Przykłady nieakceptowanych zachowań:
 
-* Sekistyczny język lub obrazowanie i niechciana uwaga
+* Język seksistowski lub seksualizujący oraz niechciana uwaga
 * Trolling, obelgi i komentarze poniżające, ataki osobiste lub polityczne
 * Nękanie publiczne lub prywatne
 * Publikowanie prywatnych informacji innych osób bez wyraźnej zgody
@@ -82,7 +82,7 @@ dyskusje), także gdy reprezentujesz projekt publicznie.
 
 ### Egzekwowanie
 
-O nadużyciach możesz zgłaszać przez **prywatny security advisory na GitHubie**
-lub bezpośrednio przez funkcję zgłoszenia treści. Każde zgłoszenie zostanie
+Nadużycia możesz zgłaszać przez funkcję **zgłoszenia treści na GitHubie**
+lub bezpośrednio do opiekuna projektu. Każde zgłoszenie zostanie
 rozpatrzone; opiekunowie mają prawo usuwać, edytować i odrzucać komentarze,
 commity, kod, issues i pull requesty niezgodne z kodeksem.
