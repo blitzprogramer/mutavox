@@ -1,0 +1,14 @@
+[package]
+name = "mutavox"
+version = "0.1.0"
+description = "Live voice mutator with the soul of an analog studio rack"
+edition = "2021"
+license = "MIT"
+publish = false
+
+[dependencies]
+gpui = "0.2"
+cpal = "0.15"
+ringbuf = "0.4"
+ureq = "2"
+zip = { version = "2", default-features = false, features = ["deflate"] }

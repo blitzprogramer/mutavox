@@ -1,0 +1,14 @@
+Bundled fonts and their licenses:
+
+- Barlow Semi Condensed (Regular, Medium)
+  Copyright 2017 The Barlow Project Authors (https://github.com/jpt/barlow)
+  License: SIL Open Font License 1.1
+  https://raw.githubusercontent.com/google/fonts/main/ofl/barlowsemicondensed/OFL.txt
+
+- JetBrains Mono (Regular)
+  Copyright 2020 JetBrains
+  License: SIL Open Font License 1.1
+  https://raw.githubusercontent.com/JetBrains/JetBrainsMono/master/OFL.txt
+
+The SIL OFL 1.1 permits bundling, embedding and redistribution of these
+fonts in both open and closed source software.
