@@ -202,9 +202,11 @@ The readout is honest: each active module contributes its real cost, shown live.
 <a id="contributing"></a>
 ## 🤝 Contributing
 
-Bug reports, ideas and pull requests are welcome. Before a PR, please run
-`cargo test -p mutavox` and `cargo clippy -p mutavox`. By contributing you agree that
-your contribution is released under the project's license.
+Bug reports, ideas and pull requests are welcome - see
+[CONTRIBUTING](.github/CONTRIBUTING.md) for the house rules (the audio path
+never allocates, never locks), the [code of conduct](.github/CODE_OF_CONDUCT.md)
+and the [security policy](.github/SECURITY.md). Every file is in English and
+Polish.
 
 <a id="license"></a>
 ## 📜 License
