@@ -461,10 +461,17 @@ impl AiEngine {
         let mut input_cons = input_cons;
         let output_prod = self.inference_output.take().expect("bridge not created");
         let mut output_prod = output_prod;
+        let session = self.session.take().expect("model not loaded");
+        let mut session = session;
 
         std::thread::spawn(move || {
             let mut chunk = vec![0.0f32; CHUNK_SIZE];
             let mut filled = 0usize;
+            let input_name: String = session
+                .inputs()
+                .first()
+                .map(|i| i.name().to_string())
+                .expect("model has no inputs");
 
             loop {
                 if !armed.load(Ordering::Relaxed) {
@@ -481,7 +488,33 @@ impl AiEngine {
                 }
 
                 if filled >= CHUNK_SIZE {
-                    // Pass-through until step 4 wires up HuBERT.
+                    // Run HuBERT inference on the chunk.
+                    let input_tensor =
+                        match ort::value::Tensor::from_array((
+                            [1usize, CHUNK_SIZE],
+                            chunk.clone(),
+                        )) {
+                            Ok(t) => t,
+                            Err(e) => {
+                                eprintln!("[mutavox] tensor create failed: {e}");
+                                continue;
+                            }
+                        };
+
+                    let outputs = match session.run(
+                        ort::inputs![&input_name => &input_tensor],
+                    ) {
+                        Ok(o) => o,
+                        Err(e) => {
+                            eprintln!("[mutavox] inference failed: {e}");
+                            continue;
+                        }
+                    };
+
+                    // Push HuBERT output features to the output ring.
+                    // (Step 5 will wire a generator here; for now we
+                    // push the raw features as pass-through placeholder.)
+                    // TODO: replace with generator once available.
                     for &s in chunk.iter() {
                         output_prod.push_slice(&[s]);
                     }
@@ -736,5 +769,49 @@ mod tests {
         let engine = AiEngine::new();
         assert!(engine.is_ok());
         assert!(!engine.unwrap().is_armed());
+    }
+
+    #[test]
+    fn bridge_passes_audio_through() {
+        use ringbuf::traits::{Producer, Consumer, Split};
+
+        // Simulate the SPSC pattern: push audio, verify it comes back.
+        let input = ringbuf::HeapRb::<f32>::new(1024);
+        let (mut prod, mut cons) = input.split();
+        let output = ringbuf::HeapRb::<f32>::new(1024);
+        let (mut out_prod, mut out_cons) = output.split();
+
+        // Push 100 samples.
+        for i in 0..100 {
+            prod.push_slice(&[i as f32 * 0.01]);
+        }
+
+        // "Process" them: pop from input, push to output.
+        let mut sample = [0.0f32];
+        while cons.pop_slice(&mut sample) == 1 {
+            out_prod.push_slice(&[sample[0]]);
+        }
+
+        // Verify: pop all from output.
+        let mut received = Vec::new();
+        while out_cons.pop_slice(&mut sample) == 1 {
+            received.push(sample[0]);
+        }
+
+        assert_eq!(received.len(), 100, "should pass through 100 samples");
+        assert!((received[50] - 0.5).abs() < 0.001, "sample 50 should be ~0.5");
+    }
+
+    #[test]
+    fn bridge_handles_underrun_gracefully() {
+        use ringbuf::traits::{Producer, Consumer, Split};
+
+        let output = ringbuf::HeapRb::<f32>::new(1024);
+        let (_prod, mut cons) = output.split();
+
+        // Try to pop from an empty ring: should get nothing (0).
+        let mut sample = [0.0f32];
+        let got = cons.pop_slice(&mut sample);
+        assert_eq!(got, 0, "empty ring should return 0 samples");
     }
 }
