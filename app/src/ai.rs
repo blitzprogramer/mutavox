@@ -323,14 +323,35 @@ fn scan_onnx_structure(bytes: &[u8]) -> Result<(), AiError> {
 
 // ---- engine ----
 
-pub struct AiShared {
-    armed: AtomicBool,
+/// How many samples to buffer before running inference.
+/// HuBERT processes 1 second of 16 kHz audio per inference.
+/// Our engine runs at 48 kHz, so 48000 samples = 1 second.
+const CHUNK_SIZE: usize = 48000;
+
+/// Ring buffer capacity for the AI pipeline.
+const AI_RING_CAP: usize = CHUNK_SIZE * 3;
+
+/// The audio-side bridge: owns the producer (push raw in) and the
+/// consumer (pop converted out). Moved into the audio callback,
+/// same pattern as every other DSP module in the engine.
+pub struct AiAudioBridge {
+    pub input_prod: ringbuf::HeapProd<f32>,
+    pub output_cons: ringbuf::HeapCons<f32>,
+    armed: Arc<AtomicBool>,
 }
 
-impl AiShared {
-    pub fn new() -> Self {
-        Self {
-            armed: AtomicBool::new(false),
+impl AiAudioBridge {
+    /// Push a raw sample in, get a converted sample back.
+    /// If the AI hasn't produced output yet, passes through.
+    #[inline]
+    pub fn process(&mut self, raw: f32) -> f32 {
+        use ringbuf::traits::{Producer, Consumer};
+        self.input_prod.push_slice(&[raw]);
+        let mut out = [0.0f32];
+        if self.output_cons.pop_slice(&mut out) == 1 {
+            out[0]
+        } else {
+            raw
         }
     }
 
@@ -340,9 +361,11 @@ impl AiShared {
 }
 
 pub struct AiEngine {
-    shared: Arc<AiShared>,
-    _env: ort::environment::Environment,
-    _session: Option<ort::session::Session>,
+    armed: Arc<AtomicBool>,
+    env: ort::environment::Environment,
+    session: Option<ort::session::Session>,
+    inference_input: Option<ringbuf::HeapCons<f32>>,
+    inference_output: Option<ringbuf::HeapProd<f32>>,
 }
 
 impl AiEngine {
@@ -354,14 +377,29 @@ impl AiEngine {
             .map_err(|e| AiError::Session(e.to_string()))?;
 
         Ok(Self {
-            shared: Arc::new(AiShared::new()),
-            _env: env,
-            _session: None,
+            armed: Arc::new(AtomicBool::new(false)),
+            env,
+            session: None,
+            inference_input: None,
+            inference_output: None,
         })
     }
 
-    pub fn shared(&self) -> Arc<AiShared> {
-        Arc::clone(&self.shared)
+    pub fn is_armed(&self) -> bool {
+        self.armed.load(Ordering::Relaxed)
+    }
+
+    /// Creates the audio-side bridge and the inference thread.
+    /// Returns the bridge for the audio callback to own.
+    /// The inference thread runs on its own, consuming from the
+    /// input ring and producing to the output ring.
+    pub fn start(
+        &mut self,
+        path: &Path,
+    ) -> Result<AiAudioBridge, AiError> {
+        self.load_model(path)?;
+        self.spawn_inference();
+        self.create_bridge()
     }
 
     pub fn load_model(&mut self, path: &Path) -> Result<(), AiError> {
@@ -380,21 +418,84 @@ impl AiEngine {
         scan_onnx_structure(&bytes)?;
 
         let session = {
-            let mut builder = ort::session::Session::builder(&self._env)
+            let mut builder = ort::session::Session::builder(&self.env)
                 .map_err(|e| AiError::Session(e.to_string()))?;
             builder
                 .commit_from_memory(&bytes)
                 .map_err(|e| AiError::Session(e.to_string()))?
         };
 
-        self.shared.armed.store(true, Ordering::Relaxed);
-        self._session = Some(session);
+        self.armed.store(true, Ordering::Relaxed);
+        self.session = Some(session);
         Ok(())
     }
 
-    pub fn unload(&mut self) {
-        self.shared.armed.store(false, Ordering::Relaxed);
-        self._session = None;
+    /// Creates the ring buffer halves. The audio bridge gets the
+    /// producer (push in) and consumer (pop out). The inference
+    /// thread gets the mirror halves. Pure SPSC, no locks.
+    fn create_bridge(&mut self) -> Result<AiAudioBridge, AiError> {
+        use ringbuf::traits::Split;
+
+        let input_ring = ringbuf::HeapRb::<f32>::new(AI_RING_CAP);
+        let (input_prod, input_cons) = input_ring.split();
+
+        let output_ring = ringbuf::HeapRb::<f32>::new(AI_RING_CAP);
+        let (output_prod, output_cons) = output_ring.split();
+
+        // Store the inference-side halves for the thread.
+        self.inference_input = Some(input_cons);
+        self.inference_output = Some(output_prod);
+
+        Ok(AiAudioBridge {
+            input_prod,
+            output_cons,
+            armed: Arc::clone(&self.armed),
+        })
+    }
+
+    fn spawn_inference(&mut self) {
+        use ringbuf::traits::{Consumer, Producer};
+
+        let armed = Arc::clone(&self.armed);
+        let input_cons = self.inference_input.take().expect("bridge not created");
+        let mut input_cons = input_cons;
+        let output_prod = self.inference_output.take().expect("bridge not created");
+        let mut output_prod = output_prod;
+
+        std::thread::spawn(move || {
+            let mut chunk = vec![0.0f32; CHUNK_SIZE];
+            let mut filled = 0usize;
+
+            loop {
+                if !armed.load(Ordering::Relaxed) {
+                    break;
+                }
+
+                let mut sample = [0.0f32];
+                while input_cons.pop_slice(&mut sample) == 1 {
+                    chunk[filled] = sample[0];
+                    filled += 1;
+                    if filled >= CHUNK_SIZE {
+                        break;
+                    }
+                }
+
+                if filled >= CHUNK_SIZE {
+                    // Pass-through until step 4 wires up HuBERT.
+                    for &s in chunk.iter() {
+                        output_prod.push_slice(&[s]);
+                    }
+                    filled = 0;
+                } else {
+                    std::thread::sleep(std::time::Duration::from_millis(5));
+                }
+            }
+        });
+    }
+
+    pub fn stop(&mut self) {
+        self.armed.store(false, Ordering::Relaxed);
+        self.session = None;
     }
 }
 
@@ -634,6 +735,6 @@ mod tests {
     fn engine_starts() {
         let engine = AiEngine::new();
         assert!(engine.is_ok());
-        assert!(!engine.unwrap().shared().is_armed());
+        assert!(!engine.unwrap().is_armed());
     }
 }

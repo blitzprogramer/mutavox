@@ -1434,7 +1434,7 @@ fn main() {
         match ai::AiEngine::new() {
             Ok(mut engine) => {
                 match engine.load_model(std::path::Path::new(&args[2])) {
-                    Ok(()) => println!("MODEL: CLEAN, armed = {}", engine.shared().is_armed()),
+                    Ok(()) => println!("MODEL: CLEAN, armed = {}", engine.is_armed()),
                     Err(e) => println!("MODEL: REJECTED - {}", e),
                 }
             }
