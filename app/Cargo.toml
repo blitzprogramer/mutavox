@@ -12,3 +12,4 @@ cpal = "0.15"
 ringbuf = "0.4"
 ureq = "2"
 zip = { version = "2", default-features = false, features = ["deflate"] }
+ort = { version = "2.0.0-rc.15", features = ["download-binaries", "directml"] }

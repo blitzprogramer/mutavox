@@ -15,6 +15,7 @@
 // No console window in release; debug keeps it for audio error logs.
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod ai;
 mod audio;
 mod cable;
 mod formant;
@@ -1427,6 +1428,21 @@ impl Focusable for SignalPath {
 
 
 fn main() {
+    // Quick AI model scan test when passed --scan-model <file>.
+    let args: Vec<String> = std::env::args().collect();
+    if args.len() == 3 && args[1] == "--scan-model" {
+        match ai::AiEngine::new() {
+            Ok(mut engine) => {
+                match engine.load_model(std::path::Path::new(&args[2])) {
+                    Ok(()) => println!("MODEL: CLEAN, armed = {}", engine.shared().is_armed()),
+                    Err(e) => println!("MODEL: REJECTED - {}", e),
+                }
+            }
+            Err(e) => println!("ENGINE FAILED - {}", e),
+        }
+        return;
+    }
+
     // Leave a trace in %TEMP% if anything ever panics - the debug
     // console vanishes with the crash, the log file does not.
     std::panic::set_hook(Box::new(|info| {
