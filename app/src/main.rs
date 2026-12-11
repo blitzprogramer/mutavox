@@ -19,6 +19,7 @@ mod ai;
 mod audio;
 mod cable;
 mod formant;
+mod pickle;
 mod reverb;
 mod tune;
 
@@ -1439,6 +1440,53 @@ fn main() {
                 }
             }
             Err(e) => println!("ENGINE FAILED - {}", e),
+        }
+        return;
+    }
+
+    // Safe pickle parser test: --scan-pth <file.pth>
+    if args.len() == 3 && args[1] == "--scan-pth" {
+        let path = std::path::Path::new(&args[2]);
+        println!("scanning: {}", path.display());
+        let start = std::time::Instant::now();
+        match pickle::safe_load_pth(path) {
+            Ok(result) => {
+                println!("PTHSafe: CLEAN");
+                println!("  total data: {} bytes", result.total_bytes);
+                println!("  layers: {}", result.layers.len());
+                println!("  time: {:?}", start.elapsed());
+            }
+            Err(e) => {
+                println!("PTHSafe: REJECTED");
+                println!("  reason: {}", e);
+                println!("  time: {:?}", start.elapsed());
+            }
+        }
+        return;
+    }
+
+    // Extract raw tensors from .pth: --extract-pth <file.pth>
+    if args.len() == 3 && args[1] == "--extract-pth" {
+        let path = std::path::Path::new(&args[2]);
+        println!("extracting storage tensors from: {}", path.display());
+        let start = std::time::Instant::now();
+        match pickle::extract_storage_tensors(path) {
+            Ok(tensors) => {
+                println!("Extracted {} storage tensors:", tensors.len());
+                let mut total_vals = 0usize;
+                for (name, values) in &tensors {
+                    println!("  [{}] {} float32 values ({:.2} KB)",
+                        name, values.len(), values.len() as f32 * 4.0 / 1024.0);
+                    total_vals += values.len();
+                }
+                println!("TOTAL: {} tensors, {} float32 values ({:.2} MB)",
+                    tensors.len(), total_vals,
+                    total_vals as f32 * 4.0 / (1024.0 * 1024.0));
+                println!("time: {:?}", start.elapsed());
+            }
+            Err(e) => {
+                println!("EXTRACTION FAILED: {}", e);
+            }
         }
         return;
     }
