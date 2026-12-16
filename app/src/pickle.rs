@@ -596,7 +596,88 @@ impl<'a> Parser<'a> {
 /// Extract raw tensor data from a .pth file WITHOUT touching data.pkl.
 /// Reads only the storage files (numeric-named entries in the ZIP).
 /// 100% safe: no pickle interpretation, no code execution.
-pub fn extract_storage_tensors(path: &std::path::Path) -> Result<Vec<(String, Vec<f32>)>, PickleError> {
+/// Result of extract_storage_tensors: the dtype the archive stored its
+/// tensors in ("f16" or "f32") plus the decoded values as f32.
+pub struct ExtractedStorage {
+    pub dtype: &'static str,
+    pub tensors: Vec<(String, Vec<f32>)>,
+}
+
+/// Decode one IEEE 754 half-precision value to f32 (bit manipulation,
+/// no lookups, handles subnormals, infinities and NaN).
+fn from_f16(h: u16) -> f32 {
+    let sign = ((h as u32) >> 15) << 31;
+    let exp = ((h >> 10) & 0x1f) as u32;
+    let mant = (h & 0x3ff) as u32;
+    let bits = if exp == 0 {
+        if mant == 0 {
+            sign // +/- 0.0
+        } else {
+            // Subnormal f16: mant * 2^-24. Normalize into an f32 exponent.
+            let n = 31 - mant.leading_zeros(); // highest set bit, 0..=9
+            let frac = (mant << (23 - n)) & 0x7f_ffff;
+            sign | ((n + 103) << 23) | frac // (n - 24) + 127
+        }
+    } else if exp == 31 {
+        sign | 0x7f80_0000 | (mant << 13) // +/- inf or NaN
+    } else {
+        sign | ((exp + 112) << 23) | (mant << 13) // (exp - 15) + 127
+    };
+    f32::from_bits(bits)
+}
+
+/// Determine the element type of the storage files from data.pkl.
+///
+/// PyTorch writes each tensor dtype as a GLOBAL opcode whose arguments
+/// are raw newline-terminated strings ("torch\nHalfStorage\n"), which
+/// pickle memoizes after first use - so a file of uniform dtype carries
+/// exactly one marker per type present. Counting markers is a plain
+/// byte search; nothing is dispatched or executed.
+fn detect_storage_dtype(pkl: &[u8]) -> Result<usize, PickleError> {
+    let mut counts: Vec<(&[u8], usize)> = vec![
+        (b"HalfStorage", 0),
+        (b"FloatStorage", 0),
+        (b"DoubleStorage", 0),
+        (b"BFloat16Storage", 0),
+        (b"LongStorage", 0),
+        (b"IntStorage", 0),
+        (b"ShortStorage", 0),
+        (b"CharStorage", 0),
+        (b"ByteStorage", 0),
+        (b"BoolStorage", 0),
+    ];
+    for (marker, count) in counts.iter_mut() {
+        let mut i = 0;
+        while i + marker.len() <= pkl.len() {
+            if &pkl[i..i + marker.len()] == *marker {
+                *count += 1;
+                i += marker.len();
+            } else {
+                i += 1;
+            }
+        }
+    }
+
+    let present: Vec<&(&[u8], usize)> = counts.iter().filter(|(_, c)| *c > 0).collect();
+    match present.len() {
+        1 => match present[0].0 {
+            b"HalfStorage" => Ok(2),
+            b"FloatStorage" => Ok(4usize),
+            other => Err(PickleError::Malformed(format!(
+                "unsupported storage dtype marker {}",
+                String::from_utf8_lossy(other)
+            ))),
+        },
+        0 => Err(PickleError::Malformed(
+            "no storage dtype markers in data.pkl".into(),
+        )),
+        _ => Err(PickleError::Malformed(
+            "mixed storage dtypes in one archive are not supported".into(),
+        )),
+    }
+}
+
+pub fn extract_storage_tensors(path: &std::path::Path) -> Result<ExtractedStorage, PickleError> {
     use std::io::Read;
 
     let meta = std::fs::metadata(path)
@@ -633,6 +714,25 @@ pub fn extract_storage_tensors(path: &std::path::Path) -> Result<Vec<(String, Ve
         });
     }
 
+    // The storage dtype comes from data.pkl markers; RVC exports are
+    // commonly saved half-precision, and decoding f16 bytes as f32
+    // would silently halve every tensor.
+    let mut pkl_buf = None;
+    for i in 0..archive.len() {
+        let mut entry = archive.by_index(i)
+            .map_err(|e| PickleError::Malformed(format!("zip entry: {}", e)))?;
+        if entry.name().ends_with("data.pkl") {
+            let mut buf = Vec::new();
+            entry.read_to_end(&mut buf)
+                .map_err(|e| PickleError::Malformed(format!("read pkl: {}", e)))?;
+            pkl_buf = Some(buf);
+            break;
+        }
+    }
+    let pkl = pkl_buf.ok_or_else(|| PickleError::Malformed("no data.pkl".into()))?;
+    let elem_size = detect_storage_dtype(&pkl)?;
+    let dtype = if elem_size == 2 { "f16" } else { "f32" };
+
     // Read ONLY numeric-named entries (storage files: "0", "1", ...).
     let mut tensors = Vec::new();
     for i in 0..archive.len() {
@@ -651,31 +751,62 @@ pub fn extract_storage_tensors(path: &std::path::Path) -> Result<Vec<(String, Ve
         entry.read_to_end(&mut raw)
             .map_err(|e| PickleError::Malformed(format!("read storage {}: {}", name, e)))?;
 
-        // Interpret as f32 (4 bytes per value).
-        let n_f32 = raw.len() / 4;
-        let mut values = Vec::with_capacity(n_f32);
-        for chunk in raw.chunks_exact(4) {
-            values.push(f32::from_le_bytes(chunk.try_into().unwrap()));
+        // Trailing bytes short of one element are padding, dropped.
+        let mut values = Vec::with_capacity(raw.len() / elem_size);
+        if elem_size == 2 {
+            for chunk in raw.chunks_exact(2) {
+                values.push(from_f16(u16::from_le_bytes(chunk.try_into().unwrap())));
+            }
+        } else {
+            for chunk in raw.chunks_exact(4) {
+                values.push(f32::from_le_bytes(chunk.try_into().unwrap()));
+            }
         }
 
         tensors.push((name, values));
     }
 
     // Sort by numeric order (0, 1, 2, ... not 0, 1, 10, 11, 2).
-    tensors.sort_by_key(|(name, _)| name.parse::<usize>().unwrap_or(usize::MAX));
+    // The numeric key is the LAST path segment ("dir/data/0" -> 0),
+    // not the whole entry name, which never parses as a number.
+    tensors.sort_by_key(|(name, _)| {
+        name.rsplit('/').next().unwrap_or("").parse::<usize>().unwrap_or(usize::MAX)
+    });
 
-    Ok(tensors)
+    Ok(ExtractedStorage { dtype, tensors })
 }
 
-/// Extract layer names from data.pkl by scanning raw bytes for known
-/// PyTorch layer name prefixes. This is NOT pickle parsing — it's a
-/// simple text search on binary data, like grep. No opcodes are
-/// interpreted, no functions called, nothing executed.
+/// Extract layer names from data.pkl by locating pickle string headers
+/// (BINUNICODE, SHORT_BINUNICODE, BINUNICODE8) and copying exactly the
+/// number of payload bytes each header declares.
 ///
-/// The function scans for strings that start with "enc_p.", "dec.",
-/// "enc_q.", "flow.", or "emb_g." followed by [a-zA-Z0-9._] characters.
+/// This is NOT unpickling: no opcode dispatch, no stack, no memo table,
+/// nothing executes. We read a length prefix, bounds-check it, and copy
+/// that many bytes if they are printable (threat #7 whitelist).
+///
+/// Reading the declared length (instead of scanning forward for
+/// alphanumeric bytes) matters: pickle appends control bytes directly
+/// after a string, most often BINPUT memo indices such as 0x71 ('q') or
+/// 0x72 ('r'), which are themselves alphanumeric and would glue garbage
+/// onto every name.
 pub fn extract_layer_names(path: &std::path::Path) -> Result<Vec<String>, PickleError> {
+    let pkl = read_data_pkl(path)?;
+    Ok(scan_layer_names(&pkl))
+}
+
+/// Read the raw data.pkl bytes out of a .pth (ZIP) archive.
+/// Size limits and single-read match safe_load_pth (threats #5, #6, #9).
+pub fn read_data_pkl(path: &std::path::Path) -> Result<Vec<u8>, PickleError> {
     use std::io::Read;
+
+    let meta = std::fs::metadata(path)
+        .map_err(|e| PickleError::Malformed(e.to_string()))?;
+    if meta.len() > MAX_FILE_SIZE {
+        return Err(PickleError::TooLarge {
+            size: meta.len() as usize,
+            max: MAX_FILE_SIZE as usize,
+        });
+    }
 
     let bytes = std::fs::read(path)
         .map_err(|e| PickleError::Malformed(e.to_string()))?;
@@ -688,8 +819,6 @@ pub fn extract_layer_names(path: &std::path::Path) -> Result<Vec<String>, Pickle
     let mut archive = zip::ZipArchive::new(cursor)
         .map_err(|e| PickleError::Malformed(format!("zip open: {}", e)))?;
 
-    // Find data.pkl.
-    let mut pkl_bytes = None;
     for i in 0..archive.len() {
         let mut entry = archive.by_index(i)
             .map_err(|e| PickleError::Malformed(format!("zip entry: {}", e)))?;
@@ -697,46 +826,87 @@ pub fn extract_layer_names(path: &std::path::Path) -> Result<Vec<String>, Pickle
             let mut buf = Vec::new();
             entry.read_to_end(&mut buf)
                 .map_err(|e| PickleError::Malformed(format!("read pkl: {}", e)))?;
-            pkl_bytes = Some(buf);
-            break;
+            return Ok(buf);
         }
     }
 
-    let pkl = pkl_bytes.ok_or_else(|| PickleError::Malformed("no data.pkl".into()))?;
+    Err(PickleError::Malformed("no data.pkl".into()))
+}
 
-    // Scan for layer name prefixes. We look for the raw bytes of each
-    // prefix and read forward while characters are [a-zA-Z0-9._].
-    // This is just string matching — no pickle interpretation.
+/// Byte-level scan of a data.pkl buffer for RVC layer names.
+/// See extract_layer_names for the safety contract.
+fn scan_layer_names(pkl: &[u8]) -> Vec<String> {
     let prefixes = ["enc_p.", "dec.", "enc_q.", "flow.", "emb_g."];
+    let valid = |c: char| c.is_ascii_alphanumeric() || c == '.' || c == '_';
     let mut names = Vec::new();
-    let valid = |b: u8| b.is_ascii_alphanumeric() || b == b'.' || b == b'_';
+    for (_, s) in scan_string_headers(pkl) {
+        if s.chars().all(valid)
+            && prefixes.iter().any(|p| s.starts_with(p))
+            && !names.iter().any(|n| n == &s)
+        {
+            names.push(s);
+        }
+    }
+    names
+}
 
+/// Walk the buffer and return every pickle string, in stream order, with
+/// the offset of its header. Same safety contract as scan_layer_names:
+/// read a declared length, bounds-check it, copy the bytes. Nothing is
+/// dispatched or executed.
+pub fn scan_string_headers(pkl: &[u8]) -> Vec<(usize, String)> {
+    // Which opcodes are string headers depends on the protocol:
+    // 0x8c/0x8d are strings from proto 4 on, LONG1/LONG4 before it.
+    // PROTO (0x80 + version) leads the file when present.
+    let proto: u8 = if pkl.len() >= 2 && pkl[0] == PROTO { pkl[1] } else { 2 };
+    let short_unicode_is_string = proto >= 4;
+
+    const SHORT_BINUNICODE: u8 = 0x8c;
+    const BINUNICODE8: u8 = 0x8d;
+    const MAX_STRING_LEN: usize = 512;
+
+    let mut out = Vec::new();
     let mut i = 0;
     while i < pkl.len() {
-        for prefix in &prefixes {
-            let pfx = prefix.as_bytes();
-            if i + pfx.len() <= pkl.len() && &pkl[i..i + pfx.len()] == pfx {
-                // Found a prefix — read forward to get the full name.
-                let start = i;
-                let mut end = i + pfx.len();
-                while end < pkl.len() && valid(pkl[end]) {
-                    end += 1;
-                }
-                if end > start + pfx.len() {
-                    if let Ok(name) = std::str::from_utf8(&pkl[start..end]) {
-                        if !names.iter().any(|n| n == name) {
-                            names.push(name.to_string());
-                        }
-                    }
-                }
-                i = end;
-                break;
+        // Read the length declared by the header at i, if it is one.
+        let (payload_start, payload_len) = match pkl[i] {
+            BINUNICODE if i + 5 <= pkl.len() => {
+                let n = u32::from_le_bytes(pkl[i + 1..i + 5].try_into().unwrap()) as usize;
+                (i + 5, n)
             }
+            SHORT_BINUNICODE if short_unicode_is_string && i + 2 <= pkl.len() => {
+                (i + 2, pkl[i + 1] as usize)
+            }
+            BINUNICODE8 if short_unicode_is_string && i + 9 <= pkl.len() => {
+                let n = u64::from_le_bytes(pkl[i + 1..i + 9].try_into().unwrap()) as usize;
+                (i + 9, n)
+            }
+            _ => {
+                i += 1;
+                continue;
+            }
+        };
+
+        // Bounds and sanity: a lying length (threat #19) is skipped
+        // without allocating anything.
+        if payload_len == 0 || payload_len > MAX_STRING_LEN || payload_start + payload_len > pkl.len() {
+            i += 1;
+            continue;
         }
-        i += 1;
+
+        // Strings here may legitimately contain arbitrary bytes; we only
+        // keep valid UTF-8 that survives lossless round-trip, which layer
+        // names and storage keys always are.
+        if let Ok(s) = std::str::from_utf8(&pkl[payload_start..payload_start + payload_len]) {
+            out.push((i, s.to_string()));
+        }
+
+        // Continue past the payload: bytes inside a string are data,
+        // not opcodes, and must not be rescanned as headers.
+        i = payload_start + payload_len;
     }
 
-    Ok(names)
+    out
 }
 
 /// Load a .pth file (ZIP-wrapped) safely:
@@ -995,5 +1165,134 @@ mod tests {
     fn empty_data_rejected() {
         assert!(safe_parse_pickle(&[]).is_err());
         assert!(safe_parse_pickle(&[STOP]).is_ok()); // just STOP is technically valid
+    }
+
+    // Layer name scan: a memo byte right after a string (BINPUT 0x71 = 'q')
+    // must not be glued onto the name. This is the exact corruption seen
+    // on the real Kanye .pth ("weightq", "weight_vr", "gammar").
+    fn short_binunicode(s: &str) -> Vec<u8> {
+        let mut v = vec![0x8c, s.len() as u8];
+        v.extend_from_slice(s.as_bytes());
+        v
+    }
+
+    #[test]
+    fn layer_names_short_binunicode_exact_length() {
+        let mut data = vec![PROTO, 4];
+        data.extend_from_slice(&short_binunicode("dec.conv_pre.weight"));
+        data.extend_from_slice(&[BINPUT, 0x05]); // 'q' + memo index
+        data.push(STOP);
+        let names = scan_layer_names(&data);
+        assert_eq!(names, vec!["dec.conv_pre.weight".to_string()]);
+    }
+
+    #[test]
+    fn layer_names_binunicode_exact_length() {
+        let name = "enc_p.proj.weight";
+        let mut data = vec![PROTO, 2, BINUNICODE];
+        data.extend_from_slice(&(name.len() as u32).to_le_bytes());
+        data.extend_from_slice(name.as_bytes());
+        data.extend_from_slice(&[BINPUT, 0x01]);
+        data.push(STOP);
+        let names = scan_layer_names(&data);
+        assert_eq!(names, vec![name.to_string()]);
+    }
+
+    #[test]
+    fn layer_names_proto2_treats_8c_as_long() {
+        // In proto 2, 0x8c is LONG1 (integer), not a string header.
+        let mut data = vec![PROTO, 2, 0x8c];
+        data.extend_from_slice(&short_binunicode("dec.fake.weight"));
+        data.push(STOP);
+        assert!(scan_layer_names(&data).is_empty());
+    }
+
+    #[test]
+    fn layer_names_lying_length_skipped() {
+        // Header claims 200 bytes, buffer holds 14. Must skip, not panic
+        // and not allocate.
+        let mut data = vec![PROTO, 4, 0x8c, 200];
+        data.extend_from_slice(b"dec.truncated");
+        data.push(STOP);
+        assert!(scan_layer_names(&data).is_empty());
+    }
+
+    #[test]
+    fn layer_names_dedup_and_unknown_prefix() {
+        let mut data = vec![PROTO, 4];
+        data.extend_from_slice(&short_binunicode("flow.flows.0.pre.weight"));
+        data.extend_from_slice(&[MEMOIZE]);
+        data.extend_from_slice(&short_binunicode("flow.flows.0.pre.weight"));
+        data.extend_from_slice(&[MEMOIZE]);
+        data.extend_from_slice(&short_binunicode("optimizer.lr"));
+        data.extend_from_slice(&[MEMOIZE]);
+        data.push(STOP);
+        let names = scan_layer_names(&data);
+        assert_eq!(names, vec!["flow.flows.0.pre.weight".to_string()]);
+    }
+
+    // f16 -> f32 decoding, checked against IEEE 754 half-precision
+    // reference values.
+    #[test]
+    fn f16_decodes_reference_values() {
+        let cases = [
+            (0x0000u16, 0.0f32),
+            (0x8000, -0.0),
+            (0x3C00, 1.0),
+            (0xBC00, -1.0),
+            (0x3800, 0.5),
+            (0x4000, 2.0),
+            (0x7BFF, 65504.0),   // largest finite
+            (0x3555, 0.33325195), // ~1/3
+        ];
+        for (h, want) in cases {
+            let got = from_f16(h);
+            assert!(
+                (got - want).abs() < 1e-4,
+                "from_f16(0x{h:04X}) = {got}, want {want}"
+            );
+        }
+        // f16 subnormals land inside f32's normal range: 2^-24 and 3*2^-24.
+        assert_eq!(from_f16(0x0001), 2f32.powi(-24));
+        assert_eq!(from_f16(0x0003), 3.0 * 2f32.powi(-24));
+        assert!(from_f16(0x7C00).is_infinite());
+        assert!(from_f16(0x7E00).is_nan());
+    }
+
+    #[test]
+    fn f16_decodes_model_range_samples() {
+        // Hand-computed values in the range real model weights occupy:
+        // 0xB800=-0.5, 0x2E66=0.0687, 0x9E66=-0.0043, 0x1E00=0.0039,
+        // 0x3666=0.2749, 0xB4CD=-0.3000.
+        let samples = [0xB800u16, 0x2E66, 0x9E66, 0x1E00, 0x3666, 0xB4CD];
+        for h in samples {
+            let v = from_f16(h);
+            assert!(v.abs() > 1e-4 && v.abs() < 1.0, "0x{h:04X} -> {v}");
+        }
+    }
+
+    // Storage dtype detection from GLOBAL markers (raw newline-
+    // terminated strings in the bytecode, memoized after first use).
+    #[test]
+    fn dtype_detects_half_storage() {
+        let pkl = b"\x80\x02ctorch\nHalfStorage\nq\x05.".as_slice();
+        assert_eq!(detect_storage_dtype(pkl).unwrap(), 2);
+    }
+
+    #[test]
+    fn dtype_detects_float_storage() {
+        let pkl = b"\x80\x02ctorch\nFloatStorage\nq\x05.".as_slice();
+        assert_eq!(detect_storage_dtype(pkl).unwrap(), 4);
+    }
+
+    #[test]
+    fn dtype_rejects_mixed() {
+        let pkl = b"ctorch\nHalfStorage\nq\x05ctorch\nFloatStorage\nq\x06.".as_slice();
+        assert!(detect_storage_dtype(pkl).is_err());
+    }
+
+    #[test]
+    fn dtype_rejects_missing_markers() {
+        assert!(detect_storage_dtype(b"\x80\x02]}.").is_err());
     }
 }

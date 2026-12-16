@@ -1471,16 +1471,17 @@ fn main() {
         println!("extracting storage tensors from: {}", path.display());
         let start = std::time::Instant::now();
         match pickle::extract_storage_tensors(path) {
-            Ok(tensors) => {
-                println!("Extracted {} storage tensors:", tensors.len());
+            Ok(storage) => {
+                println!("dtype: {} (decoded to f32)", storage.dtype);
+                println!("Extracted {} storage tensors:", storage.tensors.len());
                 let mut total_vals = 0usize;
-                for (name, values) in &tensors {
+                for (name, values) in &storage.tensors {
                     println!("  [{}] {} float32 values ({:.2} KB)",
                         name, values.len(), values.len() as f32 * 4.0 / 1024.0);
                     total_vals += values.len();
                 }
                 println!("TOTAL: {} tensors, {} float32 values ({:.2} MB)",
-                    tensors.len(), total_vals,
+                    storage.tensors.len(), total_vals,
                     total_vals as f32 * 4.0 / (1024.0 * 1024.0));
                 println!("time: {:?}", start.elapsed());
             }
@@ -1504,6 +1505,27 @@ fn main() {
             }
             Err(e) => {
                 println!("MAPPING FAILED: {}", e);
+            }
+        }
+        return;
+    }
+
+    // Dump every pickle string in stream order: --debug-pkl-strings <file.pth>
+    // Diagnostic tool: shows how layer names and storage keys interleave
+    // inside data.pkl, without unpickling anything.
+    if args.len() == 3 && args[1] == "--debug-pkl-strings" {
+        let path = std::path::Path::new(&args[2]);
+        println!("pickle strings in stream order from: {}", path.display());
+        match pickle::read_data_pkl(path) {
+            Ok(pkl) => {
+                let strings = pickle::scan_string_headers(&pkl);
+                println!("{} strings ({} bytes of data.pkl):", strings.len(), pkl.len());
+                for (off, s) in &strings {
+                    println!("  @{:>7}: {}", off, s);
+                }
+            }
+            Err(e) => {
+                println!("DEBUG FAILED: {}", e);
             }
         }
         return;
