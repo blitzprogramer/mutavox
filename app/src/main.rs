@@ -1491,6 +1491,24 @@ fn main() {
         return;
     }
 
+    // Map layer names from data.pkl: --map-pth <file.pth>
+    if args.len() == 3 && args[1] == "--map-pth" {
+        let path = std::path::Path::new(&args[2]);
+        println!("mapping layer names from: {}", path.display());
+        match pickle::extract_layer_names(path) {
+            Ok(names) => {
+                println!("Found {} layer names:", names.len());
+                for (i, name) in names.iter().enumerate() {
+                    println!("  {:3}: {}", i, name);
+                }
+            }
+            Err(e) => {
+                println!("MAPPING FAILED: {}", e);
+            }
+        }
+        return;
+    }
+
     // Leave a trace in %TEMP% if anything ever panics - the debug
     // console vanishes with the crash, the log file does not.
     std::panic::set_hook(Box::new(|info| {

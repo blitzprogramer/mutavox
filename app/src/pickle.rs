@@ -667,6 +667,78 @@ pub fn extract_storage_tensors(path: &std::path::Path) -> Result<Vec<(String, Ve
     Ok(tensors)
 }
 
+/// Extract layer names from data.pkl by scanning raw bytes for known
+/// PyTorch layer name prefixes. This is NOT pickle parsing — it's a
+/// simple text search on binary data, like grep. No opcodes are
+/// interpreted, no functions called, nothing executed.
+///
+/// The function scans for strings that start with "enc_p.", "dec.",
+/// "enc_q.", "flow.", or "emb_g." followed by [a-zA-Z0-9._] characters.
+pub fn extract_layer_names(path: &std::path::Path) -> Result<Vec<String>, PickleError> {
+    use std::io::Read;
+
+    let bytes = std::fs::read(path)
+        .map_err(|e| PickleError::Malformed(e.to_string()))?;
+
+    if !bytes.starts_with(b"PK") {
+        return Err(PickleError::Malformed("not a ZIP file".into()));
+    }
+
+    let cursor = std::io::Cursor::new(&bytes);
+    let mut archive = zip::ZipArchive::new(cursor)
+        .map_err(|e| PickleError::Malformed(format!("zip open: {}", e)))?;
+
+    // Find data.pkl.
+    let mut pkl_bytes = None;
+    for i in 0..archive.len() {
+        let mut entry = archive.by_index(i)
+            .map_err(|e| PickleError::Malformed(format!("zip entry: {}", e)))?;
+        if entry.name().ends_with("data.pkl") {
+            let mut buf = Vec::new();
+            entry.read_to_end(&mut buf)
+                .map_err(|e| PickleError::Malformed(format!("read pkl: {}", e)))?;
+            pkl_bytes = Some(buf);
+            break;
+        }
+    }
+
+    let pkl = pkl_bytes.ok_or_else(|| PickleError::Malformed("no data.pkl".into()))?;
+
+    // Scan for layer name prefixes. We look for the raw bytes of each
+    // prefix and read forward while characters are [a-zA-Z0-9._].
+    // This is just string matching — no pickle interpretation.
+    let prefixes = ["enc_p.", "dec.", "enc_q.", "flow.", "emb_g."];
+    let mut names = Vec::new();
+    let valid = |b: u8| b.is_ascii_alphanumeric() || b == b'.' || b == b'_';
+
+    let mut i = 0;
+    while i < pkl.len() {
+        for prefix in &prefixes {
+            let pfx = prefix.as_bytes();
+            if i + pfx.len() <= pkl.len() && &pkl[i..i + pfx.len()] == pfx {
+                // Found a prefix — read forward to get the full name.
+                let start = i;
+                let mut end = i + pfx.len();
+                while end < pkl.len() && valid(pkl[end]) {
+                    end += 1;
+                }
+                if end > start + pfx.len() {
+                    if let Ok(name) = std::str::from_utf8(&pkl[start..end]) {
+                        if !names.iter().any(|n| n == name) {
+                            names.push(name.to_string());
+                        }
+                    }
+                }
+                i = end;
+                break;
+            }
+        }
+        i += 1;
+    }
+
+    Ok(names)
+}
+
 /// Load a .pth file (ZIP-wrapped) safely:
 /// 1. Check file size (threat #9)
 /// 2. Read once to memory (threat #6)
